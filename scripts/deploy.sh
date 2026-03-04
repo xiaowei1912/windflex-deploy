@@ -6,6 +6,9 @@
 # =============================================================================
 set -euo pipefail
 
+# Record start timestamp for deployment duration reporting
+START_TS="$(date +%s)"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -17,6 +20,14 @@ success() { echo -e "${GREEN}[OK]${NC}   $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 die()     { echo -e "${RED}[ERR]${NC}  $*" >&2; exit 1; }
 prompt()  { echo -ne "${CYAN}[?]${NC}   $* "; }
+
+format_duration() {
+    local total_seconds=$1
+    local hours=$((total_seconds/3600))
+    local mins=$(((total_seconds%3600)/60))
+    local secs=$((total_seconds%60))
+    printf "%02d:%02d:%02d" "$hours" "$mins" "$secs"
+}
 
 FORCE_MODE="${1:-}"
 if [[ "${FORCE_MODE}" == "-h" ]] || [[ "${FORCE_MODE}" == "--help" ]]; then
@@ -142,9 +153,19 @@ if [[ -d "${WINDFLEX_HOME}/.git" ]]; then
     git pull origin "${SYSTEM_BRANCH}"
     success "windflex-system updated"
 else
-    mkdir -p "$(dirname "${WINDFLEX_HOME}")"
-    git clone --branch "${SYSTEM_BRANCH}" "${SYSTEM_REPO}" "${WINDFLEX_HOME}"
-    success "windflex-system cloned to ${WINDFLEX_HOME}"
+    # If a local workspace copy exists (next to this deploy repo), prefer copying it
+    LOCAL_WS="$(cd "${REPO_ROOT}/.." && pwd)/windflex-system"
+    if [[ -d "${LOCAL_WS}/.git" ]]; then
+        info "Found local workspace at ${LOCAL_WS}; copying to ${WINDFLEX_HOME} (preserves local edits)"
+        rm -rf "${WINDFLEX_HOME}" || true
+        mkdir -p "$(dirname "${WINDFLEX_HOME}")"
+        rsync -a --delete "${LOCAL_WS}/" "${WINDFLEX_HOME}/"
+        success "Copied local windflex-system to ${WINDFLEX_HOME}"
+    else
+        mkdir -p "$(dirname "${WINDFLEX_HOME}")"
+        git clone --branch "${SYSTEM_BRANCH}" "${SYSTEM_REPO}" "${WINDFLEX_HOME}"
+        success "windflex-system cloned to ${WINDFLEX_HOME}"
+    fi
 fi
 
 cd "${WINDFLEX_HOME}"
@@ -259,4 +280,10 @@ echo "  2. Open Jenkins and create a pipeline using:"
 echo "     ${WINDFLEX_HOME}/jenkins/Jenkinsfile"
 echo "  3. Configure GIT_URL to point to your board-test-cases repo"
 echo "  4. Run the pipeline!"
+echo ""
+# Report deployment duration
+END_TS="$(date +%s)"
+ELAPSED=$((END_TS-START_TS))
+ELAPSED_FMT=$(format_duration "$ELAPSED")
+echo -e "${GREEN}  Deployment duration:${NC} ${ELAPSED_FMT} (HH:MM:SS)"
 echo ""
