@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Windflex - One-Click Deployment Script
-# Usage: sudo ./scripts/deploy.sh
+# Usage: sudo ./scripts/deploy.sh [--force]
+#        --force: Skip all prompts and deploy (useful for automation)
 # =============================================================================
 set -euo pipefail
 
@@ -15,6 +16,14 @@ info()    { echo -e "${CYAN}[INFO]${NC} $*"; }
 success() { echo -e "${GREEN}[OK]${NC}   $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 die()     { echo -e "${RED}[ERR]${NC}  $*" >&2; exit 1; }
+prompt()  { echo -ne "${CYAN}[?]${NC}   $* "; }
+
+FORCE_MODE="${1:-}"
+if [[ "${FORCE_MODE}" == "-h" ]] || [[ "${FORCE_MODE}" == "--help" ]]; then
+    echo "Usage: sudo ./scripts/deploy.sh [--force]"
+    echo "  --force: Skip checks and user prompts, deploy directly"
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -34,11 +43,75 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Pre-check: Detect if deployment is already running
+# ---------------------------------------------------------------------------
 echo ""
 echo "========================================================"
 echo "   Windflex Prototype System - Deployment"
 echo "========================================================"
 echo ""
+
+info "Checking for concurrent deployments..."
+LOCK_FILE="/tmp/windflex_deploy.lock"
+if [[ -f "${LOCK_FILE}" ]]; then
+    LOCK_PID=$(cat "${LOCK_FILE}" 2>/dev/null || true)
+    if kill -0 "${LOCK_PID}" 2>/dev/null; then
+        die "Deployment already in progress (PID: ${LOCK_PID}). Please wait or kill that process first."
+    else
+        rm -f "${LOCK_FILE}"
+    fi
+fi
+echo "$$" > "${LOCK_FILE}"
+trap "rm -f '${LOCK_FILE}'" EXIT INT TERM
+
+# Pre-check: Check if containers are already running
+WINDFLEX_HOME="${WINDFLEX_HOME:-/opt/windflex}"
+COMPOSE_FILE="${WINDFLEX_HOME}/docker-compose.yml"
+info "Checking for existing containers..."
+
+if [[ -f "${COMPOSE_FILE}" ]]; then
+    # Check if any windflex container is running
+    RUNNING=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -c '^windflex-' || true)
+    if [[ ${RUNNING} -gt 0 ]]; then
+        echo ""
+        warn "Found ${RUNNING} existing Windflex container(s) running."
+        echo ""
+        if [[ "${FORCE_MODE}" != "--force" ]]; then
+            echo "Options:"
+            echo "  1) Skip deployment and exit"
+            echo "  2) Delete containers and redeploy (preserves .env and volumes)"
+            echo "  3) Restart existing containers without redeployment"
+            echo ""
+            prompt "Choose option [1-3]: "
+            read -r CHOICE
+            case "${CHOICE}" in
+                1)
+                    info "Skipping deployment."
+                    exit 0
+                    ;;
+                2)
+                    info "Removing existing containers..."
+                    docker compose -f "${COMPOSE_FILE}" down 2>/dev/null || true
+                    success "Containers removed."
+                    ;;
+                3)
+                    info "Restarting existing containers..."
+                    docker compose -f "${COMPOSE_FILE}" up -d
+                    success "Containers restarted."
+                    exit 0
+                    ;;
+                *)
+                    die "Invalid option."
+                    ;;
+            esac
+        else
+            info "Force mode: proceeding with fresh deployment (existing containers will be replaced)."
+            docker compose -f "${COMPOSE_FILE}" down 2>/dev/null || true
+        fi
+    fi
+fi
+
+success "No conflicts detected. Proceeding with deployment."
 
 # ---------------------------------------------------------------------------
 # Step 1: Prerequisites
@@ -126,7 +199,7 @@ fi
 # Step 6: Build and start services
 # ---------------------------------------------------------------------------
 info "Step 6/7: Building Docker images..."
-${COMPOSE} --env-file "${ENV_FILE}" build
+${COMPOSE} --env-file "${ENV_FILE}" build --no-cache
 
 info "Starting services..."
 ${COMPOSE} --env-file "${ENV_FILE}" up -d

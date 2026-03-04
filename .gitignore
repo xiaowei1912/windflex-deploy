@@ -1,0 +1,29 @@
+# 依赖
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 配置文件（敏感信息）
+.env
+.env.local
+.env.*.local
+config/secrets.yml
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# 日志
+*.log
+logs/
+
+# 临时文件
+temp/
+tmp/
+*.bak
