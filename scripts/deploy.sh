@@ -149,6 +149,15 @@ fi
 
 cd "${WINDFLEX_HOME}"
 
+# If this deploy package includes helper scripts, copy them into the target
+# deployment directory so operators can run them on the server.
+if [[ -f "${REPO_ROOT}/scripts/start-services.sh" ]]; then
+    mkdir -p "${WINDFLEX_HOME}/scripts"
+    cp "${REPO_ROOT}/scripts/start-services.sh" "${WINDFLEX_HOME}/scripts/start-services.sh"
+    chmod +x "${WINDFLEX_HOME}/scripts/start-services.sh"
+    success "Copied start-services.sh to ${WINDFLEX_HOME}/scripts"
+fi
+
 # ---------------------------------------------------------------------------
 # Step 4: Configure environment
 # ---------------------------------------------------------------------------
@@ -199,7 +208,8 @@ fi
 # Step 6: Build and start services
 # ---------------------------------------------------------------------------
 info "Step 6/7: Building Docker images..."
-${COMPOSE} --env-file "${ENV_FILE}" build --no-cache
+# ${COMPOSE} --env-file "${ENV_FILE}" build --no-cache
+${COMPOSE} --env-file "${ENV_FILE}" build
 
 info "Starting services..."
 ${COMPOSE} --env-file "${ENV_FILE}" up -d
