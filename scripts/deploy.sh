@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Windflex - One-Click Deployment Script
+# Usage: sudo ./scripts/deploy.sh
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+RED='\033[0;31m';  GREEN='\033[0;32m'
+YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+
+info()    { echo -e "${CYAN}[INFO]${NC} $*"; }
+success() { echo -e "${GREEN}[OK]${NC}   $*"; }
+warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+die()     { echo -e "${RED}[ERR]${NC}  $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+WINDFLEX_HOME="${WINDFLEX_HOME:-/opt/windflex}"
+SYSTEM_REPO="${SYSTEM_REPO:-https://github.com/xiaowei1912/windflex-system.git}"
+SYSTEM_BRANCH="${SYSTEM_BRANCH:-main}"
+ENV_FILE="${WINDFLEX_HOME}/.env"
+
+# Determine compose command
+if docker compose version &>/dev/null 2>&1; then
+    COMPOSE="docker compose"
+elif command -v docker-compose &>/dev/null; then
+    COMPOSE="docker-compose"
+else
+    die "Docker Compose not found."
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "========================================================"
+echo "   Windflex Prototype System - Deployment"
+echo "========================================================"
+echo ""
+
+# ---------------------------------------------------------------------------
+# Step 1: Prerequisites
+# ---------------------------------------------------------------------------
+info "Step 1/7: Checking prerequisites..."
+bash "${SCRIPT_DIR}/check-prerequisites.sh" || die "Prerequisites check failed."
+success "Prerequisites OK"
+
+# ---------------------------------------------------------------------------
+# Step 2: USB permissions
+# ---------------------------------------------------------------------------
+info "Step 2/7: Setting up USB permissions..."
+if [[ $EUID -eq 0 ]]; then
+    bash "${SCRIPT_DIR}/setup-usb-permissions.sh"
+else
+    warn "Not running as root - skipping USB permission setup. Run manually: sudo ${SCRIPT_DIR}/setup-usb-permissions.sh"
+fi
+success "USB permissions configured"
+
+# ---------------------------------------------------------------------------
+# Step 3: Clone / update windflex-system
+# ---------------------------------------------------------------------------
+info "Step 3/7: Cloning/updating windflex-system to ${WINDFLEX_HOME}..."
+if [[ -d "${WINDFLEX_HOME}/.git" ]]; then
+    cd "${WINDFLEX_HOME}"
+    git fetch origin
+    git checkout "${SYSTEM_BRANCH}"
+    git pull origin "${SYSTEM_BRANCH}"
+    success "windflex-system updated"
+else
+    mkdir -p "$(dirname "${WINDFLEX_HOME}")"
+    git clone --branch "${SYSTEM_BRANCH}" "${SYSTEM_REPO}" "${WINDFLEX_HOME}"
+    success "windflex-system cloned to ${WINDFLEX_HOME}"
+fi
+
+cd "${WINDFLEX_HOME}"
+
+# ---------------------------------------------------------------------------
+# Step 4: Configure environment
+# ---------------------------------------------------------------------------
+info "Step 4/7: Configuring environment..."
+if [[ ! -f "${ENV_FILE}" ]]; then
+    cp .env.example "${ENV_FILE}"
+    echo ""
+    warn "Environment file created at ${ENV_FILE}"
+    warn "IMPORTANT: Edit this file with your actual settings before continuing!"
+    warn "  Required: BOARD_IP, GIT_URL, GIT_USER, GIT_TOKEN"
+    echo ""
+    read -rp "Press ENTER after editing ${ENV_FILE} to continue, or Ctrl+C to abort... "
+else
+    success "Existing ${ENV_FILE} found, using it."
+fi
+
+# Source env file for validation
+set -o allexport
+source "${ENV_FILE}"
+set +o allexport
+
+# Validate required variables
+[[ -n "${BOARD_IP:-}" ]]  || die "BOARD_IP is required in ${ENV_FILE}"
+success "Environment configured (BOARD_IP=${BOARD_IP}, POWER_MODEL=${POWER_MODEL:-Non-programmable})"
+
+# ---------------------------------------------------------------------------
+# Step 5: Generate SSH key if not present
+# ---------------------------------------------------------------------------
+info "Step 5/7: Checking SSH key..."
+SSH_KEY_PATH="${BOARD_SSH_KEY_PATH:-/root/.ssh/id_rsa}"
+if [[ ! -f "${SSH_KEY_PATH}" ]]; then
+    info "Generating SSH key at ${SSH_KEY_PATH}..."
+    mkdir -p "$(dirname "${SSH_KEY_PATH}")"
+    ssh-keygen -t rsa -b 4096 -f "${SSH_KEY_PATH}" -N '' -C "windflex@$(hostname)"
+    success "SSH key generated: ${SSH_KEY_PATH}"
+    echo ""
+    info "Public key to push to the board:"
+    cat "${SSH_KEY_PATH}.pub"
+    echo ""
+    warn "Push this key to the board before running tests!"
+    warn "You can use: ssh-copy-id -i ${SSH_KEY_PATH}.pub ${BOARD_SSH_USER:-root}@${BOARD_IP}"
+    warn "Or use ADB key push after deployment via the hardware service API."
+else
+    success "SSH key found: ${SSH_KEY_PATH}"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 6: Build and start services
+# ---------------------------------------------------------------------------
+info "Step 6/7: Building Docker images..."
+${COMPOSE} --env-file "${ENV_FILE}" build
+
+info "Starting services..."
+${COMPOSE} --env-file "${ENV_FILE}" up -d
+
+success "All services started"
+
+# ---------------------------------------------------------------------------
+# Step 7: Health check
+# ---------------------------------------------------------------------------
+info "Step 7/7: Verifying deployment..."
+sleep 10
+
+HARDWARE_PORT="${HARDWARE_SERVICE_PORT:-8000}"
+JENKINS_PORT="${JENKINS_HTTP_PORT:-8080}"
+
+check_service() {
+    local name=$1 url=$2
+    local retries=12 delay=5
+    for ((i=1; i<=retries; i++)); do
+        if curl -sf "$url" &>/dev/null; then
+            success "$name is reachable at $url"
+            return 0
+        fi
+        echo -e "  Waiting for $name ($i/${retries})..."
+        sleep $delay
+    done
+    warn "$name did not become healthy at $url within timeout"
+    return 1
+}
+
+check_service "hardware-service" "http://localhost:${HARDWARE_PORT}/api/v1/health"
+check_service "Jenkins"          "http://localhost:${JENKINS_PORT}/login"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "========================================================"
+echo -e "${GREEN}  Windflex deployment complete!${NC}"
+echo "========================================================"
+echo ""
+echo "  Hardware Service API:   http://localhost:${HARDWARE_PORT}/docs"
+echo "  Jenkins:                http://localhost:${JENKINS_PORT}"
+echo "  Jenkins admin password: check JENKINS_ADMIN_PASSWORD in ${ENV_FILE}"
+echo ""
+echo "Next steps:"
+echo "  1. Push SSH key to the board (see above)"
+echo "  2. Open Jenkins and create a pipeline using:"
+echo "     ${WINDFLEX_HOME}/jenkins/Jenkinsfile"
+echo "  3. Configure GIT_URL to point to your board-test-cases repo"
+echo "  4. Run the pipeline!"
+echo ""
